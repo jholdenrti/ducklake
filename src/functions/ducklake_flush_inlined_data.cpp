@@ -353,6 +353,8 @@ struct FileDeleteInfo {
 	idx_t existing_delete_begin_snapshot = 0;
 	string existing_delete_encryption_key;
 	DeleteFileFormat existing_delete_format = DeleteFileFormat::PARQUET;
+	idx_t existing_delete_file_size_bytes = 0;
+	optional_idx existing_delete_footer_size;
 };
 
 static void FlushInlinedFileDeletions(ClientContext &context, DuckLakeCatalog &catalog,
@@ -373,7 +375,8 @@ static void FlushInlinedFileDeletions(ClientContext &context, DuckLakeCatalog &c
 SELECT del.file_id, data.path, data.path_is_relative, del.row_id, del.begin_snapshot,
        existing_del.delete_file_id, existing_del.path as del_path, existing_del.path_is_relative as del_path_is_relative,
        existing_del.begin_snapshot as del_begin_snapshot, existing_del.encryption_key as del_encryption_key,
-       existing_del.format as del_format
+       existing_del.format as del_format, existing_del.file_size_bytes as del_file_size_bytes,
+       existing_del.footer_size as del_footer_size
 FROM {METADATA_CATALOG}.%s del
 JOIN {METADATA_CATALOG}.ducklake_data_file data ON del.file_id = data.data_file_id
 LEFT JOIN {METADATA_CATALOG}.ducklake_delete_file existing_del
@@ -411,6 +414,12 @@ WHERE del.begin_snapshot <= {SNAPSHOT_ID}
 				ReadEncryptionKey(row, 9, file_info.existing_delete_encryption_key);
 				if (!row.IsNull(10)) {
 					file_info.existing_delete_format = DeleteFileFormatFromString(row.GetValue<string>(10));
+				}
+				if (!row.IsNull(11)) {
+					file_info.existing_delete_file_size_bytes = row.GetValue<idx_t>(11);
+				}
+				if (!row.IsNull(12)) {
+					file_info.existing_delete_footer_size = row.GetValue<idx_t>(12);
 				}
 			}
 		} else {
@@ -455,6 +464,9 @@ WHERE del.begin_snapshot <= {SNAPSHOT_ID}
 			existing_delete_file_data.path = file_info.existing_delete_path;
 			existing_delete_file_data.encryption_key = file_info.existing_delete_encryption_key;
 			existing_delete_file_data.format = file_info.existing_delete_format;
+			// the scan passes the size to the reader as an open hint; a remote filesystem trusts it
+			existing_delete_file_data.file_size_bytes = file_info.existing_delete_file_size_bytes;
+			existing_delete_file_data.footer_size = file_info.existing_delete_footer_size;
 
 			auto existing_deletions = DuckLakeDeleteFilter::ScanDeleteFile(context, existing_delete_file_data);
 

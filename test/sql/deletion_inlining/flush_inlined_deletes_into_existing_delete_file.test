@@ -1,0 +1,74 @@
+# name: test/sql/deletion_inlining/flush_inlined_deletes_into_existing_delete_file.test
+# description: Flushing inlined deletes into a data file that already has a delete file reads that delete file with its real size
+# group: [deletion_inlining]
+#
+# The flush passes the existing delete file's size to the parquet reader as an open hint. The local filesystem and
+# httpfs ignore a zero hint, the Azure filesystem trusts it ("too small to be a Parquet file"), so this runs against
+# Azure storage, e.g. Azurite:
+#   docker run -d -p 10000:10000 mcr.microsoft.com/azure-storage/azurite azurite-blob --blobHost 0.0.0.0 --loose
+#   (create a container named "lake"), then set AZURE_TEST_CONNECTION_STRING to its connection string.
+
+require ducklake
+
+require parquet
+
+require-env AZURE_TEST_CONNECTION_STRING
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{UUID}.db
+
+# azure is not part of this build
+statement ok
+INSTALL azure
+
+statement ok
+LOAD azure
+
+statement ok
+SET azure_transport_option_type = 'curl'
+
+statement ok
+CREATE SECRET az (TYPE AZURE, CONNECTION_STRING '{AZURE_TEST_CONNECTION_STRING}')
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS lake (DATA_PATH 'az://lake/flush_inlined_deletes_{UUID}/', DATA_INLINING_ROW_LIMIT 10)
+
+statement ok
+CREATE TABLE lake.t (id BIGINT, v INTEGER)
+
+# 20 rows exceed the inlining limit: written to a parquet data file
+statement ok
+INSERT INTO lake.t SELECT i, i FROM range(0, 20) t(i)
+
+# 15 deletes exceed the inlining limit: written to a delete file
+statement ok
+DELETE FROM lake.t WHERE id < 15
+
+# one more delete stays inlined
+statement ok
+DELETE FROM lake.t WHERE id = 15
+
+# the flush merges the inlined delete into the existing delete file, so it has to read that file
+statement ok
+CALL ducklake_flush_inlined_data('lake', table_name => 't')
+
+query II
+SELECT COUNT(*), LIST(id ORDER BY id) FROM lake.t
+----
+4	[16, 17, 18, 19]
+
+query I
+SELECT delete_count FROM __ducklake_metadata_lake.ducklake_delete_file WHERE end_snapshot IS NULL
+----
+16
+
+# CHECKPOINT runs the same flush
+statement ok
+DELETE FROM lake.t WHERE id = 16
+
+statement ok
+CHECKPOINT lake
+
+query II
+SELECT COUNT(*), LIST(id ORDER BY id) FROM lake.t
+----
+3	[17, 18, 19]
