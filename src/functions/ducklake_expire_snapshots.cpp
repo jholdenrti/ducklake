@@ -14,6 +14,27 @@ struct ExpireSnapshotsBindData : public MetadataBindData {
 	bool dry_run = false;
 };
 
+//! Collects the non-NULL ids of a snapshot id list option; returns whether the option was given at all.
+static bool GetSnapshotIds(TableFunctionBindInput &input, const char *option, vector<string> &result) {
+	auto entry = input.named_parameters.find(option);
+	if (entry == input.named_parameters.end()) {
+		return false;
+	}
+	if (entry->second.IsNull()) {
+		return true;
+	}
+	for (auto &snapshot_id : ListValue::GetChildren(entry->second)) {
+		if (snapshot_id.IsNull()) {
+			continue;
+		}
+		if (BigIntValue::Get(snapshot_id) < 0) {
+			throw BinderException("The %s option must only contain non-negative snapshot ids.", option);
+		}
+		result.push_back(snapshot_id.ToString());
+	}
+	return true;
+}
+
 static unique_ptr<FunctionData> DuckLakeExpireSnapshotsBind(ClientContext &context, TableFunctionBindInput &input,
                                                             vector<LogicalType> &return_types,
                                                             vector<Identifier> &names) {
@@ -31,19 +52,9 @@ static unique_ptr<FunctionData> DuckLakeExpireSnapshotsBind(ClientContext &conte
 		ducklake_catalog.VerifyWritable();
 	}
 	vector<string> snapshot_ids;
-	auto versions_entry = input.named_parameters.find("versions");
-	bool has_versions = versions_entry != input.named_parameters.end();
-	if (has_versions && !versions_entry->second.IsNull()) {
-		for (auto &snapshot_id : ListValue::GetChildren(versions_entry->second)) {
-			if (snapshot_id.IsNull()) {
-				continue;
-			}
-			if (BigIntValue::Get(snapshot_id) < 0) {
-				throw BinderException("The versions option must only contain non-negative snapshot ids.");
-			}
-			snapshot_ids.push_back(snapshot_id.ToString());
-		}
-	}
+	bool has_versions = GetSnapshotIds(input, "versions", snapshot_ids);
+	vector<string> excluded_ids;
+	GetSnapshotIds(input, "exclude_versions", excluded_ids);
 	Value older_than;
 	bool has_timestamp = DuckLakeTableFunctionUtil::TryGetTimestampOption(input, "older_than", older_than);
 	if (has_versions && has_timestamp) {
@@ -73,6 +84,9 @@ static unique_ptr<FunctionData> DuckLakeExpireSnapshotsBind(ClientContext &conte
 		filter += StringUtil::Format("snapshot_time::TIMESTAMPTZ < '%s'", timestamp_filter);
 	} else {
 		filter += StringUtil::Format("snapshot_id IN (%s)", StringUtil::Join(snapshot_ids, ", "));
+	}
+	if (!excluded_ids.empty()) {
+		filter += StringUtil::Format(" AND snapshot_id NOT IN (%s)", StringUtil::Join(excluded_ids, ", "));
 	}
 	auto &transaction = DuckLakeTransaction::Get(context, ducklake_catalog);
 	auto &metadata_manager = transaction.GetMetadataManager();
@@ -109,6 +123,7 @@ DuckLakeExpireSnapshotsFunction::DuckLakeExpireSnapshotsFunction()
 		    // BIGINT rather than UBIGINT: a caller writes "versions => [2]", which is a list of signed literals, and
 		    // an unsigned parameter has no implicit cast from one. The range is checked below instead.
 		    .Add("versions", LogicalType::LIST(LogicalType::BIGINT))
+		    .Add("exclude_versions", LogicalType::LIST(LogicalType::BIGINT))
 		    .Add("dry_run", LogicalType::BOOLEAN);
 	});
 }
