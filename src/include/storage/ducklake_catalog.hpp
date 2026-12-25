@@ -163,6 +163,9 @@ public:
 	// number of table stats sets, one per next file id, kept in the object cache
 	// only transactions still on an older snapshot read an older set, so this covers a few concurrent ones
 	static constexpr const idx_t MAX_CACHED_STATS_FILE_IDS = 8;
+	// number of loaded catalogs, one per schema version, kept in the object cache
+	// transactions pin the ones they use, so dropping one never frees it under a reader, it is only loaded again
+	static constexpr const idx_t MAX_CACHED_SCHEMAS = 8;
 
 public:
 	DuckLakeCatalog(AttachedDatabase &db_p, DuckLakeOptions options);
@@ -462,10 +465,13 @@ public:
 
 private:
 	void DropSchema(ClientContext &context, DropInfo &info) override;
-	unique_ptr<DuckLakeCatalogSet> LoadSchemaForSnapshot(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot);
+	//! With a table id the set only holds the schemas and that table
+	unique_ptr<DuckLakeCatalogSet> LoadSchemaForSnapshot(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot,
+	                                                     optional_idx only_table_id = optional_idx());
 	//! Look up (or load) the ObjectCache entry for a given snapshot.
 	shared_ptr<DuckLakeSchemaCacheEntry> GetSchemaCacheEntry(DuckLakeTransaction &transaction,
-	                                                         DuckLakeSnapshot snapshot);
+	                                                         DuckLakeSnapshot snapshot,
+	                                                         optional_idx only_table_id = optional_idx());
 	void LoadNameMaps(DuckLakeTransaction &transaction);
 	string StatsCacheKey(idx_t next_file_id, TableIndex table_id) const;
 	string RecordCountCacheKey(idx_t snapshot_id) const;
@@ -483,6 +489,8 @@ private:
 	void PutStatsCacheEntries(idx_t next_file_id, vector<pair<TableIndex, shared_ptr<ObjectCacheEntry>>> entries);
 	//! Requires cache_entries_lock
 	void TrackCacheEntry(const string &key, const shared_ptr<ObjectCacheEntry> &entry);
+	//! Drops the catalog loaded first when too many schema versions are cached. Requires cache_entries_lock
+	void LimitCachedSchemas(idx_t loaded_version);
 	//! Removes the entries of this DuckLake from the object cache, as their keys belong to this instance only
 	void EvictCacheEntries();
 	//! Fails when the name or the metadata catalog of this DuckLake belongs to another DuckLake
@@ -517,7 +525,9 @@ private:
 	string instance_id;
 	mutex cache_entries_lock;
 	//! The schema and record count entries this DuckLake put in the object cache, an expired one was evicted
-	unordered_map<string, weak_ptr<ObjectCacheEntry>> cache_entries;
+	map<string, weak_ptr<ObjectCacheEntry>> cache_entries;
+	//! The schema versions whose catalog was loaded, the latest load last
+	vector<idx_t> loaded_schema_versions;
 	vector<TrackedStatsEntry> stats_cache_entries;
 	//! The number of tracked entries at which the evicted ones are forgotten
 	idx_t cache_entries_prune_size = 64;

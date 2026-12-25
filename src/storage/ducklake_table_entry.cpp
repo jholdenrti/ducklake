@@ -540,6 +540,7 @@ vector<DuckLakeInlinedTableInfo> DuckLakeTableEntry::GetInlinedDataTables(DuckLa
 		}
 		result.push_back(inlined_table);
 	}
+	transaction.GetMetadataManager().RemoveEmptySupersededInlinedTables(result);
 	return result;
 }
 

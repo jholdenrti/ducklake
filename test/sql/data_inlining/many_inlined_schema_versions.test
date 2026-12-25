@@ -1,0 +1,102 @@
+# name: test/sql/data_inlining/many_inlined_schema_versions.test
+# description: Reading inlined data of old schema versions does not load the catalog of each version
+# group: [data_inlining]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/many_inlined_schema_versions.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS ducklake (DATA_PATH '{DATA_PATH}/many_inlined_schema_versions', DATA_INLINING_ROW_LIMIT 10)
+
+# with_rows holds a row in every version, few_rows only in the first one
+statement ok
+CREATE TABLE ducklake.with_rows (id INTEGER)
+
+statement ok
+CREATE TABLE ducklake.few_rows (id INTEGER)
+
+statement ok
+INSERT INTO ducklake.few_rows VALUES (1), (2)
+
+loop i 0 20
+
+statement ok
+INSERT INTO ducklake.with_rows (id) VALUES ({i})
+
+statement ok
+ALTER TABLE ducklake.with_rows ADD COLUMN c{i} INTEGER DEFAULT {i}
+
+statement ok
+ALTER TABLE ducklake.few_rows ADD COLUMN c{i} INTEGER DEFAULT {i}
+
+endloop
+
+# start without cached schemas
+statement ok
+DETACH ducklake
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS ducklake (DATA_PATH '{DATA_PATH}/many_inlined_schema_versions', DATA_INLINING_ROW_LIMIT 10)
+
+statement ok
+CALL enable_logging('DuckLakeMetadata')
+
+query IIII
+SELECT count(*), sum(id), sum(c0), sum(c19) FROM ducklake.with_rows
+----
+20	190	0	380
+
+query IIII
+SELECT count(*), sum(id), sum(c0), sum(c19) FROM ducklake.few_rows
+----
+2	3	0	38
+
+statement ok
+CALL disable_logging()
+
+# only the current schema version is loaded as a whole
+query I
+SELECT count(*) FROM duckdb_logs_parsed('DuckLakeMetadata') WHERE query LIKE '%ducklake_macro_impl%'
+----
+1
+
+# the superseded inlined tables without rows are not read: 21 of with_rows and 2 of few_rows are left
+query I
+SELECT count(*) FROM duckdb_logs_parsed('DuckLakeMetadata') WHERE query LIKE '%inlined_data' || chr(10) || 'WHERE%'
+----
+23
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+CALL enable_logging('DuckLakeMetadata')
+
+query I
+SELECT sum(rows_flushed) FROM ducklake_flush_inlined_data('ducklake')
+----
+22
+
+statement ok
+CALL disable_logging()
+
+# a flush does not load the old versions either
+query I
+SELECT count(*) <= 2 FROM duckdb_logs_parsed('DuckLakeMetadata') WHERE query LIKE '%ducklake_macro_impl%'
+----
+true
+
+query IIII
+SELECT count(*), sum(id), sum(c0), sum(c19) FROM ducklake.with_rows
+----
+20	190	0	380
+
+query IIII
+SELECT count(*), sum(id), sum(c0), sum(c19) FROM ducklake.few_rows
+----
+2	3	0	38

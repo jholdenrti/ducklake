@@ -1,0 +1,265 @@
+# name: test/sql/data_inlining/inlined_schema_versions_correctness.test
+# description: Inlined rows of old schema versions are read right over schema changes, time travel, deletes and concurrent writers
+# group: [data_inlining]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/inlined_schema_versions_correctness.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS ducklake (DATA_PATH '{DATA_PATH}/inlined_schema_versions_correctness', DATA_INLINING_ROW_LIMIT 100)
+
+# snapshot 1 to 3
+statement ok
+CREATE TABLE ducklake.t (id INTEGER, a INTEGER, s STRUCT(x INTEGER))
+
+statement ok
+INSERT INTO ducklake.t VALUES (1, 10, {'x': 1}), (2, 20, {'x': 2})
+
+statement ok
+ALTER TABLE ducklake.t ADD COLUMN b INTEGER DEFAULT 7
+
+# snapshot 4 and 5, no row is written before the next change
+statement ok
+INSERT INTO ducklake.t VALUES (3, 30, {'x': 3}, 33)
+
+statement ok
+ALTER TABLE ducklake.t RENAME COLUMN a TO a2
+
+# snapshot 6 and 7
+statement ok
+ALTER TABLE ducklake.t ALTER a2 TYPE BIGINT
+
+statement ok
+INSERT INTO ducklake.t VALUES (4, 5000000000, {'x': 4}, 44)
+
+# snapshot 8 and 9
+statement ok
+ALTER TABLE ducklake.t ADD COLUMN s.y INTEGER
+
+statement ok
+INSERT INTO ducklake.t VALUES (5, 50, {'x': 5, 'y': 55}, 55)
+
+# snapshot 10 to 12, the new b is another column than the dropped one
+statement ok
+ALTER TABLE ducklake.t DROP COLUMN b
+
+statement ok
+ALTER TABLE ducklake.t ADD COLUMN b VARCHAR DEFAULT 'new'
+
+statement ok
+INSERT INTO ducklake.t VALUES (6, 60, {'x': 6, 'y': 66}, 'six')
+
+# an unrelated change moves the schema version of the catalog
+statement ok
+CREATE TABLE ducklake.other (i INTEGER)
+
+foreach step cached fresh
+
+query IIII
+SELECT * FROM ducklake.t ORDER BY id
+----
+1	10	{'x': 1, 'y': NULL}	new
+2	20	{'x': 2, 'y': NULL}	new
+3	30	{'x': 3, 'y': NULL}	new
+4	5000000000	{'x': 4, 'y': NULL}	new
+5	50	{'x': 5, 'y': 55}	new
+6	60	{'x': 6, 'y': 66}	six
+
+query III
+SELECT * FROM ducklake.t AT (VERSION => 2) ORDER BY id
+----
+1	10	{'x': 1}
+2	20	{'x': 2}
+
+query IIII
+SELECT * FROM ducklake.t AT (VERSION => 4) ORDER BY id
+----
+1	10	{'x': 1}	7
+2	20	{'x': 2}	7
+3	30	{'x': 3}	33
+
+statement ok
+SET VARIABLE version_4 = (SELECT snapshot_time FROM ducklake.snapshots() WHERE snapshot_id = 4)
+
+query IIII
+SELECT * FROM ducklake.t AT (TIMESTAMP => getvariable('version_4')) ORDER BY id
+----
+1	10	{'x': 1}	7
+2	20	{'x': 2}	7
+3	30	{'x': 3}	33
+
+query IIII
+SELECT id, a2, s, b FROM ducklake.t AT (VERSION => 9) WHERE id <> 2 ORDER BY id
+----
+1	10	{'x': 1, 'y': NULL}	7
+3	30	{'x': 3, 'y': NULL}	33
+4	5000000000	{'x': 4, 'y': NULL}	44
+5	50	{'x': 5, 'y': 55}	55
+
+# other tables are found at the versions whose inlined tables were read
+query I
+SELECT count(*) FROM ducklake.other AT (VERSION => 13)
+----
+0
+
+query IIII
+SELECT snapshot_id, rowid, change_type, id FROM ducklake.table_changes('t', 2, 13) ORDER BY ALL
+----
+2	0	insert	1
+2	1	insert	2
+4	2	insert	3
+7	3	insert	4
+9	4	insert	5
+12	5	insert	6
+
+onlyif step=cached
+statement ok
+DETACH ducklake
+
+onlyif step=cached
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS ducklake (DATA_PATH '{DATA_PATH}/inlined_schema_versions_correctness', DATA_INLINING_ROW_LIMIT 100)
+
+endloop
+
+# a transaction on this snapshot stays open over deletes, updates, changes and inserts of another connection
+statement ok con1
+BEGIN
+
+query II con1
+SELECT count(*), sum(a2) FROM ducklake.t
+----
+6	5000000170
+
+# snapshot 14 to 18
+statement ok con2
+DELETE FROM ducklake.t WHERE id IN (1, 4)
+
+statement ok con2
+UPDATE ducklake.t SET a2 = 21 WHERE id = 2
+
+statement ok con2
+ALTER TABLE ducklake.t ADD COLUMN c INTEGER DEFAULT 3
+
+# the old transaction must not look for its column name in the inlined table of the new version
+statement ok con2
+ALTER TABLE ducklake.t RENAME COLUMN a2 TO a3
+
+statement ok con2
+INSERT INTO ducklake.t VALUES (7, 70, {'x': 7, 'y': 77}, 'seven', 4)
+
+query IIII con1
+SELECT * FROM ducklake.t ORDER BY id
+----
+1	10	{'x': 1, 'y': NULL}	new
+2	20	{'x': 2, 'y': NULL}	new
+3	30	{'x': 3, 'y': NULL}	new
+4	5000000000	{'x': 4, 'y': NULL}	new
+5	50	{'x': 5, 'y': 55}	new
+6	60	{'x': 6, 'y': 66}	six
+
+query IIIII con2
+SELECT * FROM ducklake.t ORDER BY id
+----
+2	21	{'x': 2, 'y': NULL}	new	3
+3	30	{'x': 3, 'y': NULL}	new	3
+5	50	{'x': 5, 'y': 55}	new	3
+6	60	{'x': 6, 'y': 66}	six	3
+7	70	{'x': 7, 'y': 77}	seven	4
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM ducklake.t
+----
+5
+
+query II
+SELECT rowid, id FROM ducklake.table_changes('t', 14, 14) WHERE change_type = 'delete' ORDER BY ALL
+----
+0	1
+3	4
+
+# a rolled back delete of rows in old versions, next to local rows
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM ducklake.t WHERE id = 3
+
+statement ok
+INSERT INTO ducklake.t VALUES (8, 80, NULL, 'eight', 5)
+
+statement ok
+ALTER TABLE ducklake.t ADD COLUMN d INTEGER DEFAULT 1
+
+query II
+SELECT id, d FROM ducklake.t ORDER BY id
+----
+2	1
+5	1
+6	1
+7	1
+8	1
+
+statement ok
+ROLLBACK
+
+# every row of a version is dead, time travel still reads it
+statement ok
+DELETE FROM ducklake.t WHERE id = 3
+
+query I
+SELECT list(id ORDER BY id) FROM ducklake.t
+----
+[2, 5, 6, 7]
+
+query I
+SELECT list(id ORDER BY id) FROM ducklake.t AT (VERSION => 13)
+----
+[1, 2, 3, 4, 5, 6]
+
+query I
+SELECT sum(rows_flushed) > 0 FROM ducklake_flush_inlined_data('ducklake')
+----
+true
+
+query IIIII
+SELECT * FROM ducklake.t ORDER BY id
+----
+2	21	{'x': 2, 'y': NULL}	new	3
+5	50	{'x': 5, 'y': 55}	new	3
+6	60	{'x': 6, 'y': 66}	six	3
+7	70	{'x': 7, 'y': 77}	seven	4
+
+query IIII
+SELECT * FROM ducklake.t AT (VERSION => 4) ORDER BY id
+----
+1	10	{'x': 1}	7
+2	20	{'x': 2}	7
+3	30	{'x': 3}	33
+
+query IIII
+SELECT * FROM ducklake.t AT (VERSION => 13) ORDER BY id
+----
+1	10	{'x': 1, 'y': NULL}	new
+2	20	{'x': 2, 'y': NULL}	new
+3	30	{'x': 3, 'y': NULL}	new
+4	5000000000	{'x': 4, 'y': NULL}	new
+5	50	{'x': 5, 'y': 55}	new
+6	60	{'x': 6, 'y': 66}	six
+
+# new rows are inlined and read again after the flush
+statement ok
+INSERT INTO ducklake.t VALUES (9, 90, NULL, 'nine', 6)
+
+query I
+SELECT list(id ORDER BY id) FROM ducklake.t
+----
+[2, 5, 6, 7, 9]

@@ -1094,17 +1094,58 @@ identifier_set_t DuckLakeMetadataManager::GetInlinedTableNames(TableIndex table_
 	return table_names;
 }
 
-DuckLakeCatalogInfo DuckLakeMetadataManager::GetCatalogForSnapshot(DuckLakeSnapshot snapshot) {
+void DuckLakeMetadataManager::RemoveEmptySupersededInlinedTables(vector<DuckLakeInlinedTableInfo> &inlined_tables) {
+	idx_t latest_version = 0;
+	for (auto &inlined_table : inlined_tables) {
+		latest_version = MaxValue(latest_version, inlined_table.schema_version);
+	}
+	string query;
+	for (auto &inlined_table : inlined_tables) {
+		if (inlined_table.schema_version == latest_version) {
+			continue;
+		}
+		if (!query.empty()) {
+			query += "\nUNION ALL ";
+		}
+		query += StringUtil::Format("(SELECT %s AS table_name FROM {METADATA_CATALOG}.%s LIMIT 1)",
+		                            SQLString(inlined_table.table_name.GetIdentifierName()), inlined_table.table_name);
+	}
+	if (query.empty()) {
+		return;
+	}
+	auto result = Query(query);
+	if (result->HasError()) {
+		// another transaction can have dropped one of the tables, which reading that table reports
+		return;
+	}
+	identifier_set_t tables_with_rows;
+	for (auto &row : *result) {
+		tables_with_rows.insert(row.GetValue<Identifier>(0));
+	}
+	inlined_tables.erase(std::remove_if(inlined_tables.begin(), inlined_tables.end(),
+	                                    [&](const DuckLakeInlinedTableInfo &inlined_table) {
+		                                    return inlined_table.schema_version != latest_version &&
+		                                           tables_with_rows.count(inlined_table.table_name) == 0;
+	                                    }),
+	                     inlined_tables.end());
+}
+
+DuckLakeCatalogInfo DuckLakeMetadataManager::GetCatalogForSnapshot(DuckLakeSnapshot snapshot,
+                                                                   optional_idx only_table_id) {
 	auto &ducklake_catalog = transaction.GetCatalog();
 	return BuildCatalogForSnapshot(
 	    snapshot, [this](DuckLakeSnapshot s, string q) { return Query(s, q); }, ducklake_catalog.DataPath(),
-	    ducklake_catalog.Separator(), ducklake_catalog.SupportsV1_1Metadata());
+	    ducklake_catalog.Separator(), ducklake_catalog.SupportsV1_1Metadata(), only_table_id);
 }
 
 DuckLakeCatalogInfo DuckLakeMetadataManager::BuildCatalogForSnapshot(
     DuckLakeSnapshot snapshot, const std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string)> &query_executor,
-    const string &base_data_path, const string &separator, bool supports_v1_1_metadata) {
+    const string &base_data_path, const string &separator, bool supports_v1_1_metadata, optional_idx only_table_id) {
 	DuckLakeCatalogInfo catalog;
+	auto table_filter = [&](const string &column) {
+		return only_table_id.IsValid() ? StringUtil::Format(" AND %s = %d", column, only_table_id.GetIndex())
+		                               : string();
+	};
 	// load the schema information
 	string parent_schema_select = supports_v1_1_metadata ? ", parent_schema_id" : "";
 	auto result = query_executor(snapshot, StringUtil::Format(R"(
@@ -1169,13 +1210,14 @@ FROM {METADATA_CATALOG}.ducklake_table tbl
 LEFT JOIN (
 	SELECT *
 	FROM {METADATA_CATALOG}.ducklake_column
-	WHERE {SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < end_snapshot OR end_snapshot IS NULL)
+	WHERE {SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < end_snapshot OR end_snapshot IS NULL)%s
 ) col USING (table_id)
-WHERE {SNAPSHOT_ID} >= tbl.begin_snapshot AND ({SNAPSHOT_ID} < tbl.end_snapshot OR tbl.end_snapshot IS NULL)
+WHERE {SNAPSHOT_ID} >= tbl.begin_snapshot AND ({SNAPSHOT_ID} < tbl.end_snapshot OR tbl.end_snapshot IS NULL)%s
 ORDER BY table_id ASC, parent_column ASC NULLS FIRST, column_order ASC
 )",
 	                                           ListAggregation(TAG_FIELDS), ListAggregation(INLINED_DATA_TABLES_FIELDS),
-	                                           ListAggregation(TAG_FIELDS)));
+	                                           ListAggregation(TAG_FIELDS), table_filter("table_id"),
+	                                           table_filter("tbl.table_id")));
 	result->ThrowIfError("Failed to get table information from DuckLake: ");
 	const idx_t COLUMN_INDEX_START = 8;
 	auto &tables = catalog.tables;
@@ -1261,6 +1303,79 @@ ORDER BY table_id ASC, parent_column ASC NULLS FIRST, column_order ASC
 			parent.children.push_back(std::move(column_info));
 		}
 	}
+
+	// load partition information
+	result = query_executor(snapshot, StringUtil::Format(R"(
+SELECT partition_id, part.table_id, partition_key_index, column_id, transform
+FROM {METADATA_CATALOG}.ducklake_partition_info part
+JOIN {METADATA_CATALOG}.ducklake_partition_column part_col USING (partition_id)
+WHERE {SNAPSHOT_ID} >= part.begin_snapshot AND ({SNAPSHOT_ID} < part.end_snapshot OR part.end_snapshot IS NULL)%s
+ORDER BY part.table_id ASC, partition_id ASC, partition_key_index ASC
+)",
+	                                                     table_filter("part.table_id")));
+	result->ThrowIfError("Failed to get partition information from DuckLake: ");
+	auto &partitions = catalog.partitions;
+	for (auto &row : *result) {
+		auto partition_id = row.GetValue<uint64_t>(0);
+		auto table_id = TableIndex(row.GetValue<uint64_t>(1));
+
+		if (partitions.empty() || partitions.back().table_id != table_id) {
+			DuckLakePartitionInfo partition_info;
+			partition_info.id = partition_id;
+			partition_info.table_id = table_id;
+			partitions.push_back(std::move(partition_info));
+		}
+		auto &partition_entry = partitions.back();
+
+		DuckLakePartitionFieldInfo partition_field;
+		partition_field.partition_key_index = row.GetValue<uint64_t>(2);
+		partition_field.field_id = FieldIndex(row.GetValue<uint64_t>(3));
+		partition_field.transform = row.GetValue<string>(4);
+		partition_entry.fields.push_back(std::move(partition_field));
+	}
+
+	// load sort information
+	result = query_executor(snapshot, StringUtil::Format(R"(
+SELECT sort.sort_id, sort.table_id, sort_expr.sort_key_index, sort_expr.expression, sort_expr.dialect, sort_expr.sort_direction, sort_expr.null_order
+FROM {METADATA_CATALOG}.ducklake_sort_info sort
+JOIN {METADATA_CATALOG}.ducklake_sort_expression sort_expr USING (sort_id)
+WHERE {SNAPSHOT_ID} >= sort.begin_snapshot AND ({SNAPSHOT_ID} < sort.end_snapshot OR sort.end_snapshot IS NULL)%s
+ORDER BY sort.table_id ASC, sort.sort_id ASC, sort_expr.sort_key_index ASC
+)",
+	                                                     table_filter("sort.table_id")));
+	result->ThrowIfError("Failed to get sort information from DuckLake: ");
+	auto &sorts = catalog.sorts;
+	for (auto &row : *result) {
+		auto sort_id = row.GetValue<uint64_t>(0);
+		auto table_id = TableIndex(row.GetValue<uint64_t>(1));
+
+		if (sorts.empty() || sorts.back().table_id != table_id) {
+			DuckLakeSortInfo sort_info;
+			sort_info.id = sort_id;
+			sort_info.table_id = table_id;
+			sorts.push_back(std::move(sort_info));
+		}
+		auto &sort_entry = sorts.back();
+
+		DuckLakeSortFieldInfo sort_field;
+		sort_field.sort_key_index = row.GetValue<uint64_t>(2);
+		sort_field.expression = row.GetValue<string>(3);
+		sort_field.dialect = row.GetValue<string>(4);
+
+		auto sort_direction_str = row.GetValue<string>(5);
+		sort_field.sort_direction =
+		    (StringUtil::CIEquals(sort_direction_str, "DESC") ? OrderType::DESCENDING : OrderType::ASCENDING);
+
+		auto null_order_str = row.GetValue<string>(6);
+		sort_field.null_order = (StringUtil::CIEquals(null_order_str, "NULLS_FIRST") ? OrderByNullType::NULLS_FIRST
+		                                                                             : OrderByNullType::NULLS_LAST);
+		sort_entry.fields.push_back(std::move(sort_field));
+	}
+
+	if (only_table_id.IsValid()) {
+		return catalog;
+	}
+
 	// load view information
 	auto view_column_tags_select = supports_v1_1_metadata ? StringUtil::Format(R"(,
 	(
@@ -1343,72 +1458,6 @@ WHERE  {SNAPSHOT_ID} >= ducklake_macro.begin_snapshot AND ({SNAPSHOT_ID} < duckl
 		auto macro_implementations = row.GetValue<Value>(3);
 		macro_info.implementations = LoadMacroImplementations(macro_implementations);
 		macros.push_back(std::move(macro_info));
-	}
-
-	// load partition information
-	result = query_executor(snapshot, R"(
-SELECT partition_id, part.table_id, partition_key_index, column_id, transform
-FROM {METADATA_CATALOG}.ducklake_partition_info part
-JOIN {METADATA_CATALOG}.ducklake_partition_column part_col USING (partition_id)
-WHERE {SNAPSHOT_ID} >= part.begin_snapshot AND ({SNAPSHOT_ID} < part.end_snapshot OR part.end_snapshot IS NULL)
-ORDER BY part.table_id ASC, partition_id ASC, partition_key_index ASC
-)");
-	result->ThrowIfError("Failed to get partition information from DuckLake: ");
-	auto &partitions = catalog.partitions;
-	for (auto &row : *result) {
-		auto partition_id = row.GetValue<uint64_t>(0);
-		auto table_id = TableIndex(row.GetValue<uint64_t>(1));
-
-		if (partitions.empty() || partitions.back().table_id != table_id) {
-			DuckLakePartitionInfo partition_info;
-			partition_info.id = partition_id;
-			partition_info.table_id = table_id;
-			partitions.push_back(std::move(partition_info));
-		}
-		auto &partition_entry = partitions.back();
-
-		DuckLakePartitionFieldInfo partition_field;
-		partition_field.partition_key_index = row.GetValue<uint64_t>(2);
-		partition_field.field_id = FieldIndex(row.GetValue<uint64_t>(3));
-		partition_field.transform = row.GetValue<string>(4);
-		partition_entry.fields.push_back(std::move(partition_field));
-	}
-
-	// load sort information
-	result = query_executor(snapshot, R"(
-SELECT sort.sort_id, sort.table_id, sort_expr.sort_key_index, sort_expr.expression, sort_expr.dialect, sort_expr.sort_direction, sort_expr.null_order
-FROM {METADATA_CATALOG}.ducklake_sort_info sort
-JOIN {METADATA_CATALOG}.ducklake_sort_expression sort_expr USING (sort_id)
-WHERE {SNAPSHOT_ID} >= sort.begin_snapshot AND ({SNAPSHOT_ID} < sort.end_snapshot OR sort.end_snapshot IS NULL)
-ORDER BY sort.table_id ASC, sort.sort_id ASC, sort_expr.sort_key_index ASC
-)");
-	result->ThrowIfError("Failed to get sort information from DuckLake: ");
-	auto &sorts = catalog.sorts;
-	for (auto &row : *result) {
-		auto sort_id = row.GetValue<uint64_t>(0);
-		auto table_id = TableIndex(row.GetValue<uint64_t>(1));
-
-		if (sorts.empty() || sorts.back().table_id != table_id) {
-			DuckLakeSortInfo sort_info;
-			sort_info.id = sort_id;
-			sort_info.table_id = table_id;
-			sorts.push_back(std::move(sort_info));
-		}
-		auto &sort_entry = sorts.back();
-
-		DuckLakeSortFieldInfo sort_field;
-		sort_field.sort_key_index = row.GetValue<uint64_t>(2);
-		sort_field.expression = row.GetValue<string>(3);
-		sort_field.dialect = row.GetValue<string>(4);
-
-		auto sort_direction_str = row.GetValue<string>(5);
-		sort_field.sort_direction =
-		    (StringUtil::CIEquals(sort_direction_str, "DESC") ? OrderType::DESCENDING : OrderType::ASCENDING);
-
-		auto null_order_str = row.GetValue<string>(6);
-		sort_field.null_order = (StringUtil::CIEquals(null_order_str, "NULLS_FIRST") ? OrderByNullType::NULLS_FIRST
-		                                                                             : OrderByNullType::NULLS_LAST);
-		sort_entry.fields.push_back(std::move(sort_field));
 	}
 
 	return catalog;

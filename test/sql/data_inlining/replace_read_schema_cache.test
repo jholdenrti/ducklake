@@ -1,0 +1,94 @@
+# name: test/sql/data_inlining/replace_read_schema_cache.test
+# description: Replacing and reading tables in a long session does not keep a catalog for each schema version
+# group: [data_inlining]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/replace_read_schema_cache.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS ducklake (DATA_PATH '{DATA_PATH}/replace_read_schema_cache', DATA_INLINING_ROW_LIMIT 100)
+
+# the other tables make a copy of the catalog large
+loop i 0 30
+
+statement ok
+CREATE TABLE ducklake.other{i} (a INTEGER, b INTEGER, c INTEGER, d INTEGER, e INTEGER, f INTEGER, g INTEGER, h INTEGER)
+
+endloop
+
+loop cycle 0 2
+
+loop t 0 3
+
+statement ok
+CREATE OR REPLACE TABLE ducklake.m{t} AS SELECT i AS id, {cycle} AS cycle FROM range(10) t(i)
+
+endloop
+
+loop t 0 3
+
+query II
+SELECT sum(id), max(cycle) = {cycle} FROM ducklake.m{t}
+----
+45	true
+
+endloop
+
+endloop
+
+statement ok
+CREATE TEMP TABLE cache_size AS SELECT memory_usage_bytes AS bytes FROM duckdb_memory() WHERE tag = 'OBJECT_CACHE'
+
+loop cycle 2 14
+
+loop t 0 3
+
+statement ok
+CREATE OR REPLACE TABLE ducklake.m{t} AS SELECT i AS id, {cycle} AS cycle FROM range(10) t(i)
+
+endloop
+
+loop t 0 3
+
+query II
+SELECT sum(id), max(cycle) = {cycle} FROM ducklake.m{t}
+----
+45	true
+
+endloop
+
+endloop
+
+query I
+SELECT memory_usage_bytes < 2 * bytes FROM duckdb_memory(), cache_size WHERE tag = 'OBJECT_CACHE'
+----
+true
+
+# time travel loads the whole catalog of a version, of which only the last few are kept
+loop version 31 71
+
+statement ok
+SELECT count(*) FROM ducklake.other0 AT (VERSION => {version})
+
+endloop
+
+query I
+SELECT memory_usage_bytes < 12 * bytes FROM duckdb_memory(), cache_size WHERE tag = 'OBJECT_CACHE'
+----
+true
+
+# a version whose catalog was dropped is loaded again
+query II
+SELECT sum(id), max(cycle) FROM ducklake.m0 AT (VERSION => 31)
+----
+45	0
+
+query II
+SELECT sum(id), max(cycle) FROM ducklake.m0
+----
+45	13
