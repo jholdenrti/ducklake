@@ -1659,16 +1659,25 @@ void DuckLakeCatalog::PutStatsCacheEntries(idx_t next_file_id,
 		stats_cache_entries.push_back(TrackedStatsEntry {next_file_id, entry.first, entry.second});
 		cache.Put(StatsCacheKey(next_file_id, entry.first), std::move(entry.second));
 	}
-	if (stats_cache_entries.size() < stats_cache_entries_prune_size) {
-		return;
+	// A commit that adds files gives the stats of every table a new key, which supersedes the sets of older file ids.
+	// Keep the most recently loaded sets for transactions on older snapshots, a dropped set is only loaded again.
+	unordered_set<idx_t> kept_file_ids;
+	for (idx_t i = stats_cache_entries.size(); i > 0 && kept_file_ids.size() < MAX_CACHED_STATS_FILE_IDS; i--) {
+		kept_file_ids.insert(stats_cache_entries[i - 1].next_file_id);
 	}
-	// the object cache evicts entries on its own, and a put replaces the entry of a key
-	auto expired = [](const TrackedStatsEntry &entry) {
-		return entry.entry.expired();
+	auto drop = [&](const TrackedStatsEntry &entry) {
+		if (entry.entry.expired()) {
+			// the object cache evicts entries on its own, and a put replaces the entry of a key
+			return true;
+		}
+		if (kept_file_ids.find(entry.next_file_id) != kept_file_ids.end()) {
+			return false;
+		}
+		cache.Delete(StatsCacheKey(entry.next_file_id, entry.table_id));
+		return true;
 	};
-	stats_cache_entries.erase(std::remove_if(stats_cache_entries.begin(), stats_cache_entries.end(), expired),
+	stats_cache_entries.erase(std::remove_if(stats_cache_entries.begin(), stats_cache_entries.end(), drop),
 	                          stats_cache_entries.end());
-	stats_cache_entries_prune_size = MaxValue<idx_t>(stats_cache_entries_prune_size, stats_cache_entries.size() * 2);
 }
 
 void DuckLakeCatalog::EvictCacheEntries() {

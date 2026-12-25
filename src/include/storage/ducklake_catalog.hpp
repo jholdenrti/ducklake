@@ -160,6 +160,9 @@ class DuckLakeCatalog : public Catalog {
 public:
 	// default target file size: 512MB
 	static constexpr const idx_t DEFAULT_TARGET_FILE_SIZE = 1 << 29;
+	// number of table stats sets, one per next file id, kept in the object cache
+	// only transactions still on an older snapshot read an older set, so this covers a few concurrent ones
+	static constexpr const idx_t MAX_CACHED_STATS_FILE_IDS = 8;
 
 public:
 	DuckLakeCatalog(AttachedDatabase &db_p, DuckLakeOptions options);
@@ -518,7 +521,6 @@ private:
 	vector<TrackedStatsEntry> stats_cache_entries;
 	//! The number of tracked entries at which the evicted ones are forgotten
 	idx_t cache_entries_prune_size = 64;
-	idx_t stats_cache_entries_prune_size = 512;
 	//! Whether or not the catalog is initialized
 	bool initialized = false;
 	//! Whether or not the metadata server can execute the commit retry loop server-side.

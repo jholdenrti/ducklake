@@ -1,0 +1,90 @@
+# name: test/sql/stats/stats_cache_superseded.test
+# description: commits that add files do not grow the table stats in the object cache without bound
+# group: [stats]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{UUID}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS ducklake (DATA_PATH '{DATA_PATH}/stats_cache_superseded', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE TABLE ducklake.tbl (
+	id INTEGER, a INTEGER,
+	col_0 INTEGER, col_1 INTEGER, col_2 INTEGER, col_3 INTEGER,
+	col_4 INTEGER, col_5 INTEGER, col_6 INTEGER, col_7 INTEGER,
+	col_8 INTEGER, col_9 INTEGER, col_10 INTEGER, col_11 INTEGER,
+	col_12 INTEGER, col_13 INTEGER, col_14 INTEGER, col_15 INTEGER,
+	col_16 INTEGER, col_17 INTEGER, col_18 INTEGER, col_19 INTEGER,
+	col_20 INTEGER, col_21 INTEGER, col_22 INTEGER, col_23 INTEGER,
+	col_24 INTEGER, col_25 INTEGER, col_26 INTEGER, col_27 INTEGER,
+	col_28 INTEGER, col_29 INTEGER, col_30 INTEGER, col_31 INTEGER
+)
+
+statement ok
+INSERT INTO ducklake.tbl (id, a) VALUES (0, 0)
+
+# this transaction stays on the first stats set, which the commits below supersede
+statement ok con1
+BEGIN
+
+query II con1
+SELECT min(a), max(a) FROM ducklake.tbl
+----
+0	0
+
+loop i 1 11
+
+statement ok
+INSERT INTO ducklake.tbl (id, a) VALUES ({i}, {i})
+
+query I
+SELECT max(id) = {i} FROM ducklake.tbl WHERE a >= {i}
+----
+true
+
+endloop
+
+statement ok
+CREATE TEMP TABLE after_ten AS SELECT memory_usage_bytes AS bytes FROM duckdb_memory() WHERE tag = 'OBJECT_CACHE'
+
+loop i 11 60
+
+statement ok
+INSERT INTO ducklake.tbl (id, a) VALUES ({i}, {i})
+
+query I
+SELECT max(id) = {i} FROM ducklake.tbl WHERE a >= {i}
+----
+true
+
+endloop
+
+query I
+SELECT (SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = 'OBJECT_CACHE') <= (SELECT bytes * 1.5 FROM after_ten)
+----
+true
+
+# the dropped set is loaded again, with the stats of the snapshot of the transaction
+query II con1
+SELECT min(a), max(a) FROM ducklake.tbl
+----
+0	0
+
+query I con1
+SELECT count(*) FROM ducklake.tbl WHERE a >= 0
+----
+1
+
+statement ok con1
+COMMIT
+
+query II con1
+SELECT min(a), max(a) FROM ducklake.tbl
+----
+0	59
